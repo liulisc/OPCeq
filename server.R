@@ -5,8 +5,14 @@ library(dplyr)
 
 human <- readRDS("data/Human_DietSeurat.rds")
 mouse <- readRDS("data/Mouse_DietSeurat.rds")
+gbm <- readRDS("data/Sonpatki_GBM_OPC_diet.rds")
 human_to_mouse <- readRDS("data/human_to_mouse.rds")
 mouse_to_human <- readRDS("data/mouse_to_human.rds")
+
+gbm$clusters <- factor(
+  as.character(gbm$OPC_subcluster_name),
+  levels = c("Cluster_1", "Cluster_2", "Cluster_3", "synOPC")
+)
 
 human_color <- "#B3D9FF"
 mouse_color <- "#FFCCCC"
@@ -24,6 +30,14 @@ get_gene_pair <- function(gene) {
   if (gene %in% rownames(mouse)) {
     mouse_gene <- gene
     human_gene <- unname(mouse_to_human[gene])
+  }
+  
+  if (is.na(human_gene) && gene %in% rownames(gbm)) {
+    human_gene <- gene
+    mapped <- unname(human_to_mouse[gene])
+    if (!is.na(mapped)) {
+      mouse_gene <- mapped
+    }
   }
   
   list(
@@ -111,17 +125,16 @@ add_ttest_star <- function(p, df, g1, g2, y_limit = NULL) {
   t_label <- if (is.na(t_stat)) "t = NA" else sprintf("t = %.2f", t_stat)
   
   y_max <- max(df$expression, na.rm = TRUE)
-  if (!is.null(y_limit)) {
-    y_bracket <- 1.82
-    y_tick <- 1.68
-    y_sig <- 2.22
-    y_t <- 2.02
-  } else {
-    y_bracket <- if (y_max <= 0) 0.6 else y_max * 1.12
-    y_tick <- if (y_max <= 0) 0.5 else y_max * 1.05
-    y_sig <- y_bracket + max(0.18, y_max * 0.16)
-    y_t <- y_bracket + max(0.06, y_max * 0.05)
+  if (!is.finite(y_max) || y_max <= 0) {
+    y_max <- 1
   }
+  if (!is.null(y_limit) && is.finite(y_limit)) {
+    y_max <- max(y_max, y_limit)
+  }
+  y_bracket <- y_max * 1.12
+  y_tick <- y_max * 1.05
+  y_sig <- y_bracket + max(0.18, y_max * 0.16)
+  y_t <- y_bracket + max(0.06, y_max * 0.05)
   sig_size <- if (identical(sig_label, "N/S")) 5 else 7
   
   p <- p +
@@ -145,11 +158,8 @@ add_ttest_star <- function(p, df, g1, g2, y_limit = NULL) {
       size = 4.5
     )
   
-  if (is.null(y_limit)) {
-    p <- p + coord_cartesian(ylim = c(NA, y_sig * 1.12), clip = "off")
-  } else {
-    p <- p + coord_cartesian(ylim = c(-0.1, 2.45), clip = "off")
-  }
+  pad_bottom <- max(0.1, y_max * 0.03)
+  p <- p + coord_cartesian(ylim = c(-pad_bottom, y_sig * 1.12), clip = "off")
   p
 }
 
@@ -329,15 +339,20 @@ make_vln_from_df <- function(df, title) {
     )
   
   groups <- levels(df$group)
-  p <- p +
-    scale_y_continuous(
-      breaks = seq(0, 2, by = 0.5)
-    )
+  y_max <- suppressWarnings(max(df$expression, na.rm = TRUE))
+  if (!is.finite(y_max) || y_max <= 0) {
+    y_max <- 1
+  }
+  y_breaks <- pretty(c(0, y_max), n = 5)
+  y_breaks <- y_breaks[y_breaks >= 0]
+  p <- p + scale_y_continuous(breaks = y_breaks)
   
   if (length(groups) == 2) {
-    p <- add_ttest_star(p, df, groups[[1]], groups[[2]], y_limit = 2)
+    p <- add_ttest_star(p, df, groups[[1]], groups[[2]])
   } else {
-    p <- p + coord_cartesian(ylim = c(-0.1, 2), clip = "off")
+    pad_bottom <- max(0.1, y_max * 0.03)
+    y_top <- max(max(y_breaks), y_max * 1.08)
+    p <- p + coord_cartesian(ylim = c(-pad_bottom, y_top), clip = "off")
   }
   
   p
@@ -348,10 +363,13 @@ server <- function(input, output, session) {
   
   human_genes <- setNames(rownames(human), paste0(rownames(human), " - human"))
   mouse_genes <- setNames(rownames(mouse), paste0(rownames(mouse), " - mouse"))
+  gbm_only <- setdiff(rownames(gbm), c(rownames(human), rownames(mouse)))
+  gbm_genes <- setNames(gbm_only, paste0(gbm_only, " - GBM"))
   
   gene_choices <- sort(c(
     human_genes,
-    mouse_genes
+    mouse_genes,
+    gbm_genes
   ))
 
   priority_genes <- gene_choices[nchar(gene_choices) <= 3]
@@ -406,13 +424,18 @@ server <- function(input, output, session) {
     selected_source("source_schizophrenia")
   })
   
+  observeEvent(input$source_glioblastoma, {
+    selected_source("source_glioblastoma")
+  })
+  
   # Placeholder: Alzheimer and Schizophrenia reuse the Grinberg objects
   # until disease-specific datasets are added.
   current_human <- reactive({
     list(
       source_Grinberg2026 = human,
       source_alzheimer = human,
-      source_schizophrenia = human
+      source_schizophrenia = human,
+      source_glioblastoma = gbm
     )[[selected_source()]]
   })
   
@@ -420,9 +443,33 @@ server <- function(input, output, session) {
     list(
       source_Grinberg2026 = mouse,
       source_alzheimer = mouse,
-      source_schizophrenia = mouse
+      source_schizophrenia = mouse,
+      source_glioblastoma = mouse
     )[[selected_source()]]
   })
+  
+  compare_ready <- reactiveVal(FALSE)
+  compare_human <- reactiveVal(character(0))
+  compare_mouse <- reactiveVal(character(0))
+  
+  observeEvent(selected_source(), {
+    updateCheckboxGroupInput(
+      session,
+      "human_clusters",
+      choices = get_cluster_levels(current_human()),
+      selected = character(0)
+    )
+    updateCheckboxGroupInput(
+      session,
+      "mouse_clusters",
+      choices = get_cluster_levels(current_mouse()),
+      selected = character(0)
+    )
+    compare_ready(FALSE)
+    compare_human(character(0))
+    compare_mouse(character(0))
+    removeModal()
+  }, ignoreNULL = FALSE)
   
   cap_selection <- function(input_id, selected) {
     if (length(selected) > 8) {
@@ -443,10 +490,8 @@ server <- function(input, output, session) {
   }, ignoreNULL = TRUE)
   
   across_active <- reactive({
-    h <- input$human_clusters
-    m <- input$mouse_clusters
-    n_total <- length(h) + length(m)
-    length(h) >= 1 && length(m) >= 1 && n_total >= 2 && n_total <= 8
+    isTRUE(compare_ready()) &&
+      (length(compare_human()) + length(compare_mouse())) >= 2
   })
   
   across_dismissed <- reactiveVal(FALSE)
@@ -454,6 +499,29 @@ server <- function(input, output, session) {
   dismiss_across <- function() {
     across_dismissed(TRUE)
     removeModal()
+  }
+  
+  show_across_modal <- function() {
+    n_cats <- length(compare_human()) + length(compare_mouse())
+    modal_w <- min(1800, 520 + n_cats * 170)
+    plot_h <- if (n_cats >= 6) "400px" else "360px"
+    showModal(modalDialog(
+      title = "Across-category comparison",
+      tags$style(HTML(sprintf(
+        ".modal-dialog { max-width: min(96vw, %dpx) !important; width: min(96vw, %dpx) !important; }",
+        modal_w,
+        modal_w
+      ))),
+      plotOutput("across_vln_modal", height = plot_h),
+      uiOutput("across_stats_modal"),
+      easyClose = FALSE,
+      size = "l",
+      footer = actionButton(
+        "close_across_popup",
+        "Close",
+        class = "btn btn-primary"
+      )
+    ))
   }
   
   observeEvent(input$close_across_popup, {
@@ -464,37 +532,30 @@ server <- function(input, output, session) {
     dismiss_across()
   })
   
-  observeEvent(
-    list(input$human_clusters, input$mouse_clusters, input$gene),
-    {
-      across_dismissed(FALSE)
-      if (isTRUE(across_active()) && !is.null(input$gene) && nzchar(input$gene)) {
-        n_cats <- length(input$human_clusters) + length(input$mouse_clusters)
-        modal_w <- min(1800, 520 + n_cats * 170)
-        plot_h <- if (n_cats >= 6) "400px" else "360px"
-        showModal(modalDialog(
-          title = "Across-category comparison",
-          tags$style(HTML(sprintf(
-            ".modal-dialog { max-width: min(96vw, %dpx) !important; width: min(96vw, %dpx) !important; }",
-            modal_w,
-            modal_w
-          ))),
-          plotOutput("across_vln_modal", height = plot_h),
-          uiOutput("across_stats_modal"),
-          easyClose = FALSE,
-          size = "l",
-          footer = actionButton(
-            "close_across_popup",
-            "Close",
-            class = "btn btn-primary"
-          )
-        ))
-      } else {
-        removeModal()
-      }
-    },
-    ignoreInit = TRUE
-  )
+  observeEvent(input$run_compare, {
+    h <- input$human_clusters
+    m <- input$mouse_clusters
+    n_total <- length(h) + length(m)
+    
+    if (is.null(input$gene) || !nzchar(input$gene)) {
+      showNotification("Search a gene first.", type = "warning")
+      return()
+    }
+    if (n_total < 2) {
+      showNotification("Select at least 2 categories to compare.", type = "warning")
+      return()
+    }
+    if (n_total > 8) {
+      showNotification("Select at most 8 categories.", type = "warning")
+      return()
+    }
+    
+    compare_human(h)
+    compare_mouse(m)
+    compare_ready(TRUE)
+    across_dismissed(FALSE)
+    show_across_modal()
+  })
   
   across_stats_ui <- function(n, anova_results) {
     if (n == 2) {
@@ -510,8 +571,8 @@ server <- function(input, output, session) {
     req(isTRUE(across_active()))
     req(!is.null(input$gene), nzchar(input$gene))
     gp <- gene_pair()
-    h_groups <- input$human_clusters
-    m_groups <- input$mouse_clusters
+    h_groups <- compare_human()
+    m_groups <- compare_mouse()
     
     parts <- list()
     level_order <- character(0)
@@ -556,7 +617,7 @@ server <- function(input, output, session) {
     ) {
       return(NULL)
     }
-    n_cats_main <- length(input$human_clusters) + length(input$mouse_clusters)
+    n_cats_main <- length(compare_human()) + length(compare_mouse())
     div(
       class = "across-main-panel",
       style = sprintf("min-width: %dpx; overflow-x: auto;", min(1600, 420 + n_cats_main * 150)),
@@ -596,40 +657,6 @@ server <- function(input, output, session) {
     across_stats_ui(n, anova_res)
   })
   
-  human_anova <- reactive({
-    groups <- input$human_clusters
-    if (length(groups) < 3 || length(groups) > 8) {
-      return(NULL)
-    }
-    if (is.null(input$gene) || !nzchar(input$gene)) {
-      return(NULL)
-    }
-    gp <- gene_pair()
-    if (is.na(gp$human_gene)) {
-      return(NULL)
-    }
-    df <- fetch_gene_df(current_human(), gp$human_gene)
-    df <- df[as.character(df$group) %in% groups, ]
-    build_anova_results(df)
-  })
-  
-  mouse_anova <- reactive({
-    groups <- input$mouse_clusters
-    if (length(groups) < 3 || length(groups) > 8) {
-      return(NULL)
-    }
-    if (is.null(input$gene) || !nzchar(input$gene)) {
-      return(NULL)
-    }
-    gp <- gene_pair()
-    if (is.na(gp$mouse_gene)) {
-      return(NULL)
-    }
-    df <- fetch_gene_df(current_mouse(), gp$mouse_gene)
-    df <- df[as.character(df$group) %in% groups, ]
-    build_anova_results(df)
-  })
-  
   output$human_vln <- renderPlot({
     req(!is.null(input$gene),
         nzchar(input$gene),
@@ -642,8 +669,7 @@ server <- function(input, output, session) {
       obj = current_human(),
       gene = gp$human_gene,
       fill_color = human_color,
-      species_label = "human",
-      compare_groups = input$human_clusters
+      species_label = "human"
     )
   })
   
@@ -659,8 +685,7 @@ server <- function(input, output, session) {
       obj = current_mouse(),
       gene = gp$mouse_gene,
       fill_color = mouse_color,
-      species_label = "mouse",
-      compare_groups = input$mouse_clusters
+      species_label = "mouse"
     )
   })
   
@@ -674,39 +699,19 @@ server <- function(input, output, session) {
   }
   
   output$human_star_note <- renderUI({
-    if (length(input$human_clusters) != 2) {
-      return(NULL)
-    }
-    star_note_ui()
+    NULL
   })
   
   output$mouse_star_note <- renderUI({
-    if (length(input$mouse_clusters) != 2) {
-      return(NULL)
-    }
-    star_note_ui()
+    NULL
   })
   
   output$human_anova_panel <- renderUI({
-    results <- human_anova()
-    if (is.null(results)) {
-      return(NULL)
-    }
-    div(
-      class = "anova-panel",
-      make_anova_ui(results)
-    )
+    NULL
   })
   
   output$mouse_anova_panel <- renderUI({
-    results <- mouse_anova()
-    if (is.null(results)) {
-      return(NULL)
-    }
-    div(
-      class = "anova-panel",
-      make_anova_ui(results)
-    )
+    NULL
   })
   
   # observeEvent(input$source_mouse_microglia, {

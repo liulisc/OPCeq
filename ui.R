@@ -134,6 +134,14 @@ ui <- page_navbar(
         margin-bottom: 4px;
       }
       
+      .compare-run-button {
+        width: 100%;
+        margin-top: 16px;
+        margin-bottom: 8px;
+        font-size: 1.05rem;
+        font-weight: 600;
+      }
+      
       .anova-panel {
         margin-top: 12px;
       }
@@ -240,6 +248,11 @@ ui <- page_navbar(
               label = tagList(icon("circle-chevron-right"), "Schizophrenia"),
               class = "source-button"
             ),
+            actionButton(
+              "source_glioblastoma",
+              label = tagList(icon("circle-chevron-right"), "Glioblastoma"),
+              class = "source-button"
+            ),
             # 
             # actionButton(
             #   "source_mouse_microglia",
@@ -284,6 +297,11 @@ ui <- page_navbar(
                 "Homeostatic OPC",
                 "Proliferative OPC"
               )
+            ),
+            actionButton(
+              "run_compare",
+              "Compare",
+              class = "btn btn-primary compare-run-button"
             )
           )
           
